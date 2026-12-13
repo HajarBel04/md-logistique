@@ -63,3 +63,57 @@ test('les heures de nuit ne dépassent jamais le temps de service', () => {
     assert.ok(d.heureNuit >= 0);
   }
 });
+
+// ─── Services (anomalie signalée sur l'export de F. Yousfi, novembre 2026) ───
+
+test('journée coupée (matin + soir) : un seul jour, la coupure de midi n\'est pas payée', () => {
+  const days = day([
+    row('Conduite', '03/11/26 05:40', '03/11/26 10:35'),
+    row('Repos', '03/11/26 10:35', '03/11/26 19:00'),   // coupure de midi : hors service
+    row('Conduite', '03/11/26 19:01', '03/11/26 23:17'),
+  ]);
+  assert.equal(days.length, 1);
+  assert.equal(days[0].date, '03.11.26');
+  assert.equal(days[0].tempsTravail, 9.18);              // 4 h 55 + 4 h 16
+  assert.equal(days[0].disponibilite, 0);                // la coupure de 8 h 25 n'est pas de la disponibilité
+});
+
+test('repos de nuit court (7 h 30) entre deux jours : les deux jours restent séparés', () => {
+  const days = day([
+    row('Conduite', '02/11/26 19:00', '02/11/26 22:10'),
+    row('Conduite', '03/11/26 05:41', '03/11/26 10:35'),
+  ]);
+  assert.deepEqual(days.map((d) => d.date), ['02.11.26', '03.11.26']); // avant : tout sur le 02.11
+  assert.equal(days[0].tempsTravail, 3.17);
+  assert.equal(days[1].tempsTravail, 4.9);
+});
+
+test('repos de 6 h la nuit entre deux services : ni disponibilité ni heures de nuit', () => {
+  const days = day([
+    row('Conduite', '23/11/26 19:08', '23/11/26 23:04'),
+    row('Repos', '23/11/26 23:04', '24/11/26 05:22'),
+    row('Conduite', '24/11/26 05:22', '24/11/26 05:44'),
+  ]);
+  assert.deepEqual(days.map((d) => d.date), ['23.11.26', '24.11.26']);
+  assert.equal(days[0].disponibilite, 0);                // avant : 6,30 h de disponibilité
+  assert.equal(days[0].heureNuit, 3.07);                 // 20:00 → 23:04 seulement (avant : + 6 h 18 de repos)
+});
+
+test('service de nuit à cheval sur minuit puis reprise le lendemain midi : deux jours', () => {
+  const days = day([
+    row('Conduite', '20/11/26 19:06', '21/11/26 00:13'),
+    row('Conduite', '21/11/26 12:07', '21/11/26 13:05'),
+  ]);
+  assert.deepEqual(days.map((d) => d.date), ['20.11.26', '21.11.26']);
+  assert.equal(days[0].tempsTravail, 5.12);
+  assert.equal(days[0].heureNuit, 4.22);                 // 20:00 → 00:13
+});
+
+test('petit repos pendant le service : reste compté en disponibilité', () => {
+  const [d] = day([
+    row('Conduite', '01/12/26 06:05', '01/12/26 07:50'),
+    row('Repos', '01/12/26 07:50', '01/12/26 08:02'),
+    row('Travail', '01/12/26 08:02', '01/12/26 08:23'),
+  ]);
+  assert.equal(d.disponibilite, 0.2);                    // 12 min
+});

@@ -51,10 +51,19 @@ export function breakNightMinutes(shift, breakMinutes, isCommuteRow = () => fals
   return night;
 }
 
+/**
+ * Écart minimal entre deux services. Les chauffeurs font des journées coupées (matin + soir,
+ * 5 à 9 h d'arrêt) et enchaînent parfois les jours avec 6 à 7 h de repos : un seuil de 9 h
+ * collait plusieurs jours ensemble. Dans un service, les arrêts entre deux activités restent
+ * sous 2–3 h ; au-delà de 3 h sans conduite / travail / disponibilité, c'est un nouveau service.
+ */
+export const SERVICE_GAP_MINUTES = 3 * 60;
+
 export function computeDaily(rows, homeCity, depotKeyword) {
   const map = {};
   let commuteMin = 0;
   const SHIFT_GAP = 9 * 60 * 60 * 1000;
+  const SERVICE_GAP = SERVICE_GAP_MINUTES * 60 * 1000;
   const ANOMALY = 12 * 60 * 60 * 1000;
 
   // Trier toutes les activités par heure de début
@@ -82,36 +91,39 @@ export function computeDaily(rows, homeCity, depotKeyword) {
     })
     .sort((a, b) => a.dtStart - b.dtStart);
 
-  // Grouper en shifts : pause ≥ 9h entre activités de travail = nouveau shift
-  // On ignore les "Repos" pour calculer le gap — ils remplissent le temps mais ne sont pas du travail
-  const shifts = [];
-  let cur = [];
-  let lastWorkEnd = null;
-  for (const r of sorted) {
-    if (cur.length === 0) {
-      cur.push(r);
-      if (r.act !== 'Repos') lastWorkEnd = r.dtEnd || r.dtStart;
-      continue;
-    }
-    const ref = r.act !== 'Repos' && lastWorkEnd
-      ? lastWorkEnd
-      : (cur[cur.length - 1].dtEnd || cur[cur.length - 1].dtStart);
-    if (r.dtStart - ref >= SHIFT_GAP) {
-      shifts.push(cur); cur = [r];
-      lastWorkEnd = r.act !== 'Repos' ? (r.dtEnd || r.dtStart) : null;
+  // 1) Services : activités de travail (Conduite, Travail, Disponibilité) séparées de moins de 3 h.
+  const work = sorted.filter(r => r.act !== 'Repos');
+  const services = [];
+  for (const r of work) {
+    const last = services[services.length - 1];
+    if (last && r.dtStart - last.end < SERVICE_GAP) {
+      last.rows.push(r);
+      if ((r.dtEnd || r.dtStart) > last.end) last.end = r.dtEnd || r.dtStart;
     } else {
-      cur.push(r);
-      if (r.act !== 'Repos') lastWorkEnd = r.dtEnd || r.dtStart;
+      services.push({ start: r.dtStart, end: r.dtEnd || r.dtStart, rows: [r] });
     }
   }
-  if (cur.length) shifts.push(cur);
+  // 2) Un « Repos » n'est compté que s'il tombe PENDANT un service (pause). Le repos entre deux
+  //    services (nuit, coupure de midi), avant la première ou après la dernière activité n'est
+  //    ni payé ni compté en heures de nuit.
+  for (const r of sorted) {
+    if (r.act !== 'Repos') continue;
+    const end = r.dtEnd || r.dtStart;
+    const svc = services.find(s => r.dtStart >= s.start && end <= s.end);
+    if (svc) svc.rows.push(r);
+  }
 
-  // Calculer par shift (date = début du shift)
-  for (const shift of shifts) {
-    const key = shift[0].dtStart.toLocaleDateString('fr-FR', {
+  // 3) Chaque service est rattaché au jour où il commence (un service de nuit 20:00 → 02:00
+  //    reste sur le jour de début) ; les services d'un même jour (matin + soir) s'additionnent.
+  const byDay = {};
+  for (const svc of services) {
+    const key = svc.start.toLocaleDateString('fr-FR', {
       day: '2-digit', month: '2-digit', year: '2-digit',
     }).replace(/\//g, '.');
+    (byDay[key] ||= []).push(...svc.rows.sort((a, b) => a.dtStart - b.dtStart));
+  }
 
+  for (const [key, shift] of Object.entries(byDay)) {
     if (!map[key]) map[key] = { travail: 0, travailRaw: 0, conduite: 0, dispo: 0, night: 0, commute: 0 };
 
     for (const r of shift) {
@@ -141,9 +153,9 @@ export function computeDaily(rows, homeCity, depotKeyword) {
       }
     }
 
-    // Après 4h30 de conduite → déduire 45 min de pause obligatoire (non payée), prises sur la
-    // disponibilité. Les minutes de pause situées entre 20h00 et 06h00 sont aussi retirées des
-    // heures de nuit (sinon la pause reste comptée en nuit).
+    // Après 4h30 de conduite dans la journée → déduire 45 min de pause obligatoire (non payée),
+    // prises sur la disponibilité. Les minutes de pause situées entre 20h00 et 06h00 sont aussi
+    // retirées des heures de nuit (sinon la pause reste comptée en nuit).
     if (map[key].conduite >= BREAK_AFTER_DRIVING) {
       const deducted = Math.min(BREAK_MINUTES, map[key].dispo);
       map[key].dispo -= deducted;
